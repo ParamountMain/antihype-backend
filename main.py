@@ -24,7 +24,7 @@ LLM_API_KEY = os.getenv("LLM_API_KEY", "")
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
 LLM_MODEL = os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
 
-app = FastAPI(title="AntiHype API", version="0.2.0")
+app = FastAPI(title="AntiHype API", version="0.3.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -43,6 +43,7 @@ class PulseResponse(BaseModel):
     headline: str = "Главное за сегодня"
     bullets: list[str]
     source: str = "fallback"
+    updated_at: int = 0
 
 
 class IdeaItem(BaseModel):
@@ -112,37 +113,75 @@ CACHE: dict = {"ts": 0.0, "data": None, "source": "fallback"}
 CACHE_TTL = 900  # 15 минут кэша
 
 RSS_FEEDS = [
-    "https://rssexport.rbc.ru/rbcnews/news/30/full.rss",
-    "https://www.cbr.ru/rss/eventrss",
+    ("ЦБ РФ", "https://www.cbr.ru/rss/eventrss"),
+    ("РБК Финансы", "https://rssexport.rbc.ru/rbcnews/news/30/full.rss"),
+    ("РБК Экономика", "https://rssexport.rbc.ru/rbcnews/news/20/full.rss"),
 ]
 
+FINANCE_KEYWORDS = (
+    "цб", "банк", "ставк", "инфляц", "рубл", "доллар", "юан", "валют",
+    "бирж", "мосбирж", "акци", "облигац", "офз", "дивиденд", "отчет",
+    "выручк", "прибыл", "долг", "кредит", "ипотек", "вклад", "депозит",
+    "нефт", "газ", "золот", "металл", "экспорт", "импорт", "бюджет",
+    "минфин", "налог", "санкц", "ввп", "рынок", "инвест", "фонд",
+    "крипт", "биткоин", "ipo", "котировк", "индекс", "тариф", "сектор",
+)
 
-def fetch_fresh_headlines(limit: int = 12) -> list[str]:
+NOISE_KEYWORDS = (
+    "футбол", "хокке", "матч", "олимпиад", "актер", "певец", "фильм",
+    "сериал", "погод", "синоптик", "дтп", "авари", "убийств", "суд приговор",
+    "шоу-бизнес", "рецепт", "гороскоп",
+)
+
+
+def is_market_relevant(title: str) -> bool:
+    low = title.lower()
+    if any(bad in low for bad in NOISE_KEYWORDS):
+        return False
+    return any(good in low for good in FINANCE_KEYWORDS)
+
+
+def fetch_fresh_headlines(per_feed: int = 5, max_total: int = 14) -> list[str]:
     headlines: list[str] = []
+    seen: set[str] = set()
+
     with httpx.Client(timeout=6.0, follow_redirects=True) as client:
-        for url in RSS_FEEDS:
+        for label, url in RSS_FEEDS:
+            added_from_feed = 0
             try:
                 resp = client.get(url)
                 if resp.status_code != 200:
                     continue
                 root = ET.fromstring(resp.text)
                 for item in root.findall(".//item/title"):
-                    if item.text:
-                        headlines.append(item.text.strip())
-                    if len(headlines) >= limit:
-                        return headlines
+                    if not item.text:
+                        continue
+                    title = item.text.strip()
+                    if title in seen:
+                        continue
+                    # Лента ЦБ целиком профильная, остальные фильтруем по ключевым словам
+                    if label != "ЦБ РФ" and not is_market_relevant(title):
+                        continue
+                    seen.add(title)
+                    headlines.append(f"[{label}] {title}")
+                    added_from_feed += 1
+                    if added_from_feed >= per_feed or len(headlines) >= max_total:
+                        break
             except Exception:
                 continue
+            if len(headlines) >= max_total:
+                break
+
     return headlines
 
 
-def generate_market_digest() -> tuple[dict, str]:
+def generate_market_digest(force_refresh: bool = False) -> tuple[dict, str, int]:
     now = time.time()
-    if CACHE["data"] and (now - CACHE["ts"] < CACHE_TTL):
-        return CACHE["data"], CACHE["source"]
+    if not force_refresh and CACHE["data"] and (now - CACHE["ts"] < CACHE_TTL):
+        return CACHE["data"], CACHE["source"], int(CACHE["ts"])
 
     if not LLM_API_KEY:
-        return FALLBACK_DIGEST, "fallback (no API key)"
+        return FALLBACK_DIGEST, "fallback (no API key)", int(now)
 
     headlines = fetch_fresh_headlines()
     news_block = (
@@ -152,7 +191,8 @@ def generate_market_digest() -> tuple[dict, str]:
     )
 
     prompt = f"""Ты — редактор финансового анти-хайп дайджеста для частных инвесторов.
-На основе свежих новостей ниже сформируй краткую аналитику строго в формате JSON без markdown-обертки.
+На основе свежих рыночных и макроэкономических новостей ниже сформируй краткую аналитику строго в формате JSON без markdown-обертки.
+Игнорируй нефинансовый шум, фокусируйся на ставках, инфляции, валюте, сырье, отчетностях и секторах рынка.
 
 Новости:
 {news_block}
@@ -198,11 +238,11 @@ def generate_market_digest() -> tuple[dict, str]:
             CACHE["ts"] = now
             CACHE["data"] = parsed
             CACHE["source"] = f"llm:{LLM_MODEL}"
-            return parsed, CACHE["source"]
+            return parsed, CACHE["source"], int(CACHE["ts"])
     except Exception as e:
         print(f"[LLM fallback] {e}")
 
-    return FALLBACK_DIGEST, "fallback (llm error)"
+    return FALLBACK_DIGEST, "fallback (llm error)", int(now)
 
 
 @app.get("/health")
@@ -214,27 +254,37 @@ def health():
     }
 
 
+@app.post("/api/refresh")
+def refresh_digest():
+    _, source, updated_at = generate_market_digest(force_refresh=True)
+    return {"status": "refreshed", "source": source, "updated_at": updated_at}
+
+
 @app.get("/api/pulse", response_model=PulseResponse)
-def get_pulse(tone: Tone = Query("brief")):
-    data, source = generate_market_digest()
+def get_pulse(tone: Tone = Query("brief"), refresh: bool = Query(False)):
+    data, source, updated_at = generate_market_digest(force_refresh=refresh)
     bullets = data["pulse"].get(tone) or FALLBACK_DIGEST["pulse"][tone]
     return PulseResponse(
         tone=tone,
         headline="Главное за сегодня",
         bullets=bullets,
         source=source,
+        updated_at=updated_at,
     )
 
 
 @app.get("/api/ideas", response_model=list[IdeaItem])
-def get_ideas():
-    data, _ = generate_market_digest()
+def get_ideas(refresh: bool = Query(False)):
+    data, _, _ = generate_market_digest(force_refresh=refresh)
     return data["ideas"]
 
 
 @app.get("/api/antihype", response_model=list[RadarSignal])
-def get_antihype(filter_type: RadarFilter = Query("all")):
-    data, _ = generate_market_digest()
+def get_antihype(
+    filter_type: RadarFilter = Query("all"),
+    refresh: bool = Query(False),
+):
+    data, _, _ = generate_market_digest(force_refresh=refresh)
     items = data["radar"]
     if filter_type == "all":
         return items
