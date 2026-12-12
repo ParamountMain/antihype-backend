@@ -26,7 +26,7 @@ LLM_API_KEY = os.getenv("LLM_API_KEY", "")
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
 LLM_MODEL = os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
 
-app = FastAPI(title="AntiHype API", version="0.5.0")
+app = FastAPI(title="AntiHype API", version="0.6.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -80,6 +80,7 @@ class UserPreferences(BaseModel):
     briefing_enabled: bool = True
     briefing_time: str = "09:30"
     default_tone: Tone = "brief"
+    pro_enabled: bool = False
 
 
 def load_all_prefs() -> dict[str, dict]:
