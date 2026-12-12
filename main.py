@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
+import secrets
+import string
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Literal, Optional
 
 import httpx
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from openai import OpenAI
 from pydantic import BaseModel
@@ -25,8 +29,10 @@ if env_path.exists():
 LLM_API_KEY = os.getenv("LLM_API_KEY", "")
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
 LLM_MODEL = os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
+ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "change-me-admin-key")
+CODE_SIGN_SECRET = os.getenv("CODE_SIGN_SECRET", "antihype-dynamic-secret")
 
-app = FastAPI(title="AntiHype API", version="0.6.0")
+app = FastAPI(title="AntiHype API", version="0.7.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -48,6 +54,7 @@ MARKET_LABELS: dict[MarketKey, str] = {
 
 DEFAULT_MARKETS: list[MarketKey] = ["ru_stocks", "bonds_deposits"]
 PREFS_FILE = Path(__file__).parent / "user_prefs.json"
+CODES_FILE = Path(__file__).parent / "pro_codes.json"
 
 
 class PulseResponse(BaseModel):
@@ -83,24 +90,76 @@ class UserPreferences(BaseModel):
     pro_enabled: bool = False
 
 
-def load_all_prefs() -> dict[str, dict]:
-    if not PREFS_FILE.exists():
+class ProToggleRequest(BaseModel):
+    enabled: bool = True
+    username: Optional[str] = None
+
+
+class AdminCreateCodeRequest(BaseModel):
+    custom_code: Optional[str] = None
+    max_uses: int = 1
+    ttl_seconds: int = 86400  # 24 часа по умолчанию
+    note: Optional[str] = None
+
+
+class RedeemCodeRequest(BaseModel):
+    user_id: str
+    code: str
+    username: Optional[str] = None
+
+
+def verify_admin(x_admin_key: Optional[str]) -> None:
+    if not x_admin_key or not hmac.compare_digest(x_admin_key, ADMIN_API_KEY):
+        raise HTTPException(status_code=401, detail="Invalid admin key")
+
+
+def build_complex_code() -> str:
+    alphabet = string.ascii_uppercase + string.digits
+    part_a = "".join(secrets.choice(alphabet) for _ in range(4))
+    part_b = "".join(secrets.choice(alphabet) for _ in range(4))
+    nonce = secrets.token_hex(2).upper()
+    sig = hmac.new(
+        CODE_SIGN_SECRET.encode("utf-8"),
+        f"{part_a}-{part_b}-{nonce}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:3].upper()
+    return f"AHP-{part_a}-{part_b}-{nonce}{sig}"
+
+
+def load_json_dict(path: Path) -> dict:
+    if not path.exists():
         return {}
     try:
-        return json.loads(PREFS_FILE.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return {}
+
+
+def save_json_dict(path: Path, data: dict) -> None:
+    try:
+        path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except Exception as e:
+        print(f"[JSON save error {path.name}] {e}")
+
+
+def load_all_prefs() -> dict[str, dict]:
+    return load_json_dict(PREFS_FILE)
 
 
 def save_user_prefs(prefs: UserPreferences) -> None:
     data = load_all_prefs()
     data[prefs.user_id] = prefs.model_dump()
-    try:
-        PREFS_FILE.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-    except Exception as e:
-        print(f"[Prefs save error] {e}")
+    save_json_dict(PREFS_FILE, data)
+
+
+def load_all_codes() -> dict[str, dict]:
+    return load_json_dict(CODES_FILE)
+
+
+def save_all_codes(codes: dict[str, dict]) -> None:
+    save_json_dict(CODES_FILE, codes)
 
 
 FALLBACK_DIGEST = {
@@ -324,6 +383,89 @@ def get_preferences(user_id: str):
     if user_id in all_prefs:
         return all_prefs[user_id]
     return UserPreferences(user_id=user_id).model_dump()
+
+
+@app.post("/api/preferences/{user_id}/pro")
+def set_user_pro(user_id: str, payload: ProToggleRequest):
+    all_prefs = load_all_prefs()
+    current_raw = all_prefs.get(user_id, {"user_id": user_id})
+    current_raw["user_id"] = user_id
+    current_raw["pro_enabled"] = payload.enabled
+    if payload.username:
+        current_raw["username"] = payload.username
+    prefs = UserPreferences(**current_raw)
+    save_user_prefs(prefs)
+    return {"status": "saved", "preferences": prefs}
+
+
+@app.post("/api/admin/pro-codes")
+def admin_create_pro_code(
+    payload: AdminCreateCodeRequest,
+    x_admin_key: Optional[str] = Header(None),
+):
+    verify_admin(x_admin_key)
+    now = int(time.time())
+    code = (payload.custom_code or build_complex_code()).strip().upper()
+    if len(code) < 6:
+        raise HTTPException(status_code=400, detail="Code must be at least 6 chars")
+
+    codes = load_all_codes()
+    codes[code] = {
+        "code": code,
+        "created_at": now,
+        "expires_at": now + max(60, payload.ttl_seconds),
+        "max_uses": max(1, payload.max_uses),
+        "used_count": 0,
+        "used_by": [],
+        "active": True,
+        "note": payload.note or "",
+    }
+    save_all_codes(codes)
+    return {"status": "created", "code_info": codes[code]}
+
+
+@app.get("/api/admin/pro-codes")
+def admin_list_pro_codes(x_admin_key: Optional[str] = Header(None)):
+    verify_admin(x_admin_key)
+    return {"codes": list(load_all_codes().values())}
+
+
+@app.post("/api/pro/redeem")
+def redeem_pro_code(payload: RedeemCodeRequest):
+    code = payload.code.strip().upper()
+    now = int(time.time())
+    codes = load_all_codes()
+    entry = codes.get(code)
+
+    if not entry or not entry.get("active", True):
+        raise HTTPException(status_code=404, detail="Code not found or inactive")
+    if now > int(entry.get("expires_at", 0)):
+        entry["active"] = False
+        save_all_codes(codes)
+        raise HTTPException(status_code=400, detail="Code expired")
+    if int(entry.get("used_count", 0)) >= int(entry.get("max_uses", 1)):
+        entry["active"] = False
+        save_all_codes(codes)
+        raise HTTPException(status_code=400, detail="Code usage limit reached")
+
+    entry["used_count"] = int(entry.get("used_count", 0)) + 1
+    used_by = entry.setdefault("used_by", [])
+    if payload.user_id not in used_by:
+        used_by.append(payload.user_id)
+    if entry["used_count"] >= int(entry.get("max_uses", 1)):
+        entry["active"] = False
+    save_all_codes(codes)
+
+    all_prefs = load_all_prefs()
+    current_raw = all_prefs.get(payload.user_id, {"user_id": payload.user_id})
+    current_raw["user_id"] = payload.user_id
+    current_raw["pro_enabled"] = True
+    if payload.username:
+        current_raw["username"] = payload.username
+    prefs = UserPreferences(**current_raw)
+    save_user_prefs(prefs)
+
+    return {"status": "activated", "pro_enabled": True, "preferences": prefs}
 
 
 @app.get("/api/digest/formatted")
