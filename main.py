@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 import json
 import os
 import time
@@ -25,7 +26,7 @@ LLM_API_KEY = os.getenv("LLM_API_KEY", "")
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
 LLM_MODEL = os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
 
-app = FastAPI(title="AntiHype API", version="0.4.0")
+app = FastAPI(title="AntiHype API", version="0.5.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -46,6 +47,7 @@ MARKET_LABELS: dict[MarketKey, str] = {
 }
 
 DEFAULT_MARKETS: list[MarketKey] = ["ru_stocks", "bonds_deposits"]
+PREFS_FILE = Path(__file__).parent / "user_prefs.json"
 
 
 class PulseResponse(BaseModel):
@@ -69,6 +71,35 @@ class RadarSignal(BaseModel):
     name: str
     category: Literal["quiet_panic", "overheated_consensus"]
     summary: str
+
+
+class UserPreferences(BaseModel):
+    user_id: str = "guest"
+    username: Optional[str] = None
+    markets: list[MarketKey] = DEFAULT_MARKETS
+    briefing_enabled: bool = True
+    briefing_time: str = "09:30"
+    default_tone: Tone = "brief"
+
+
+def load_all_prefs() -> dict[str, dict]:
+    if not PREFS_FILE.exists():
+        return {}
+    try:
+        return json.loads(PREFS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_user_prefs(prefs: UserPreferences) -> None:
+    data = load_all_prefs()
+    data[prefs.user_id] = prefs.model_dump()
+    try:
+        PREFS_FILE.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except Exception as e:
+        print(f"[Prefs save error] {e}")
 
 
 FALLBACK_DIGEST = {
@@ -277,6 +308,44 @@ def health():
         "status": "ok",
         "llm_configured": bool(LLM_API_KEY),
         "model": LLM_MODEL,
+    }
+
+
+@app.post("/api/preferences")
+def update_preferences(prefs: UserPreferences):
+    save_user_prefs(prefs)
+    return {"status": "saved", "preferences": prefs}
+
+
+@app.get("/api/preferences/{user_id}")
+def get_preferences(user_id: str):
+    all_prefs = load_all_prefs()
+    if user_id in all_prefs:
+        return all_prefs[user_id]
+    return UserPreferences(user_id=user_id).model_dump()
+
+
+@app.get("/api/digest/formatted")
+def get_formatted_digest(
+    tone: Tone = Query("brief"),
+    markets: Optional[list[MarketKey]] = Query(None),
+):
+    data, source, updated_at = generate_market_digest(markets=markets)
+    bullets = data["pulse"].get(tone) or FALLBACK_DIGEST["pulse"][tone]
+    lines = ["📊 AntiHype • Утренний брифинг", ""]
+    lines.extend(f"• {b}" for b in bullets)
+    if data.get("radar"):
+        top_radar = data["radar"][0]
+        lines.extend(
+            [
+                "",
+                f"🎯 Анти-хайп сигнал: {top_radar.get('ticker')} — {top_radar.get('summary')}",
+            ]
+        )
+    return {
+        "text": "\n".join(lines),
+        "source": source,
+        "updated_at": updated_at,
     }
 
 
