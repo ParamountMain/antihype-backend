@@ -371,10 +371,43 @@ def health():
     }
 
 
+@app.get("/api/preferences")
+def list_all_preferences():
+    all_prefs = load_all_prefs()
+    users = []
+    for uid, raw in all_prefs.items():
+        if isinstance(raw, dict):
+            item = dict(raw)
+            item.setdefault("user_id", uid)
+            users.append(item)
+    return {"users": users}
+
+
 @app.post("/api/preferences")
 def update_preferences(prefs: UserPreferences):
     save_user_prefs(prefs)
     return {"status": "saved", "preferences": prefs}
+
+
+@app.post("/api/preferences/{user_id}/briefing-sent")
+def mark_briefing_sent(user_id: str, payload: dict):
+    all_prefs = load_all_prefs()
+    current_raw = dict(all_prefs.get(user_id, {"user_id": user_id}))
+    current_raw["user_id"] = user_id
+    sent_date = payload.get("sent_date")
+    if sent_date:
+        current_raw["last_briefing_date"] = sent_date
+    try:
+        prefs = UserPreferences(**current_raw)
+        save_user_prefs(prefs)
+    except Exception:
+        all_prefs[user_id] = current_raw
+        import json
+        (Path(__file__).parent / "user_prefs.json").write_text(
+            json.dumps(all_prefs, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    return {"status": "ok", "user_id": user_id, "last_briefing_date": sent_date}
 
 
 @app.get("/api/preferences/{user_id}")
